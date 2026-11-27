@@ -124,9 +124,6 @@ document.addEventListener("DOMContentLoaded", () => {
     data.append('prompt', message);
     data.append('csrfmiddlewaretoken', csrfmiddlewaretoken);
     const typingBubble = showTypingIndicator();
-    
-    // Disable submit button
-    toggleSubmitButton(true);
 
     try {
       const response = await fetch("/api", {
@@ -138,10 +135,18 @@ document.addEventListener("DOMContentLoaded", () => {
         credentials: 'same-origin',
       });
 
-      typingBubble.remove();
-
       if (!response.ok) {
         console.error("Server error:", response.statusText);
+        if (response.status === 429 || response.status === 400) {
+          try {
+            const errData = await response.json();
+            if (errData && typeof errData.error === 'string' && errData.error.trim()) {
+              return { message: escapeHTML(errData.error.trim()) };
+            }
+          } catch (_) {
+            // Non-JSON response body
+          }
+        }
         return { message: "Error: Unable to get response" };
       }
 
@@ -151,9 +156,9 @@ document.addEventListener("DOMContentLoaded", () => {
       console.error("Fetch error:", error);
       return { message: "Error: Unable to fetch response" };
     } finally {
-      // Re-enable submit button and check emptiness
-      toggleSubmitButton(false);
-      checkTextareaEmpty();
+      if (typingBubble && typingBubble.parentNode) {
+        typingBubble.remove();
+      }
     }
   };
 
@@ -177,49 +182,51 @@ document.addEventListener("DOMContentLoaded", () => {
     checkTextareaEmpty(); // Check on every input
   });
 
-  const RATE_LIMIT = 3000; // 3 seconds
-  let lastSubmissionTime = 0;
-
   const MAX_MESSAGE_LENGTH = 1000;
 
   // Handle message send
   async function handleSubmit() {
-    const now = Date.now();
-    if (now - lastSubmissionTime < RATE_LIMIT) {
-        addChatBubble("Please wait a moment before sending another message.", true);
-        return;
+    if (isProcessing) {
+      return;
     }
-    lastSubmissionTime = now;
 
     const userInput = typedPrompt.value.trim();
     if (!userInput) {
-        return;
+      return;
     }
 
     if (userInput.length > MAX_MESSAGE_LENGTH) {
-        addChatBubble(`Message too long. Maximum ${MAX_MESSAGE_LENGTH} characters allowed.`, true);
-        return;
+      addChatBubble(`Message too long. Maximum ${MAX_MESSAGE_LENGTH} characters allowed.`, true);
+      return;
     }
 
-    // Store the input before clearing
-    const messageToSend = userInput;
-    
-    // Clear textarea immediately and reset inline height so CSS controls dimensions
-    typedPrompt.value = '';
-    typedPrompt.style.height = '';
-    checkTextareaEmpty(); // Check after clearing
-    
-    // Avoid jarring viewport jumps/virtual keyboard popups on mobile devices
-    if (!isMobileDevice()) {
-      typedPrompt.focus({ preventScroll: true });
+    // Lock submit button and Enter key immediately while request is in flight
+    toggleSubmitButton(true);
+
+    try {
+      // Store the input before clearing
+      const messageToSend = userInput;
+
+      // Clear textarea immediately and reset inline height so CSS controls dimensions
+      typedPrompt.value = '';
+      typedPrompt.style.height = '';
+      checkTextareaEmpty(); // Check after clearing
+
+      // Avoid jarring viewport jumps/virtual keyboard popups on mobile devices
+      if (!isMobileDevice()) {
+        typedPrompt.focus({ preventScroll: true });
+      }
+
+      // Add user message to chat
+      addChatBubble(messageToSend, false);
+
+      // Get and add bot response
+      const response = await fetchData(messageToSend);
+      addChatBubble(response.message || "Error: No message received", true);
+    } finally {
+      toggleSubmitButton(false);
+      checkTextareaEmpty();
     }
-
-    // Add user message to chat
-    addChatBubble(messageToSend, false);
-
-    // Get and add bot response
-    const response = await fetchData(messageToSend);
-    addChatBubble(response.message || "Error: No message received", true);
   }
 
   // Submit button click
@@ -233,24 +240,38 @@ document.addEventListener("DOMContentLoaded", () => {
   // Modify the Enter key event listener
   typedPrompt.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
-        const isEmpty = !typedPrompt.value.trim();
-        
-        if (isEmpty) {
-            // Prevent default behavior (new line) when textarea is empty
-            event.preventDefault();
-            return;
-        }
+      if (event.isComposing) {
+        return;
+      }
 
-        if (isMobileDevice()) {
-            // On mobile, Enter creates a new line only if there's text
-            return true;
-        } else {
-            // On desktop, Enter submits the form if there's text
-            if (!event.shiftKey && !isProcessing) {
-                event.preventDefault();
-                handleSubmit();
-            }
+      // Disable Enter submission while chatbot is processing
+      if (isProcessing) {
+        if (!event.shiftKey) {
+          event.preventDefault();
         }
+        return;
+      }
+
+      const isEmpty = !typedPrompt.value.trim();
+
+      if (isEmpty) {
+        // Prevent default behavior (new line) when textarea is empty
+        event.preventDefault();
+        return;
+      }
+
+      if (isMobileDevice()) {
+        // On mobile, Enter creates a new line only if there's text
+        return true;
+      } else {
+        // On desktop, Enter submits the form if there's text
+        if (!event.shiftKey) {
+          event.preventDefault();
+          if (!event.repeat) {
+            handleSubmit();
+          }
+        }
+      }
     }
   });
 

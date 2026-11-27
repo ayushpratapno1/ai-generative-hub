@@ -1,0 +1,154 @@
+name: Chatbot CI & Production Checks
+
+on:
+  push:
+    branches: [main, beta]
+  pull_request:
+    branches: [main, beta]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test & Syntax Checks
+    runs-on: ubuntu-latest
+
+    env:
+      DEBUG: "False"
+      PRODUCTION: "False"
+      SECRET_KEY: "ci-test-secret-key-at-least-50-chars-long-0123456789-abcdef"
+      ALLOWED_HOSTS: "localhost 127.0.0.1 testserver"
+      GOOGLE_GENAI_API_KEY: "ci-dummy-api-key"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m pip check
+
+      - name: Check Python syntax
+        run: python -m compileall -q chatbot home
+
+      - name: Check frontend JavaScript syntax
+        run: |
+          for file in home/static/js/*.js; do
+            echo "Checking $file"
+            node --check "$file"
+          done
+
+      - name: Check for uncreated Django migrations
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Apply migrations and run Django tests
+        run: |
+          python manage.py migrate --noinput
+          python manage.py test --verbosity=2
+
+  production-check:
+    name: Production Build & Deploy Verification
+    runs-on: ubuntu-latest
+
+    env:
+      DEBUG: "False"
+      PRODUCTION: "True"
+      SECRET_KEY: "ci-prod-secret-key-at-least-50-chars-long-0123456789-abcdef"
+      ALLOWED_HOSTS: "ai-generative-hub.onrender.com ai-generative-hub-beta.onrender.com 127.0.0.1 localhost testserver"
+      GOOGLE_GENAI_API_KEY: "ci-dummy-api-key"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Run production build script (build.sh)
+        run: |
+          python -m pip install --upgrade pip
+          bash build.sh
+          python -m pip check
+
+      - name: Run Django production deployment check
+        run: python manage.py check --deploy --fail-level WARNING
+
+      - name: Verify collected static assets and production HTTP/HTTPS routes
+        run: |
+          python - <<'EOF'
+          import os
+          from pathlib import Path
+          import django
+
+          os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'chatbot.settings')
+          django.setup()
+
+          from django.conf import settings
+          from django.test import Client
+
+          static_root = Path(settings.STATIC_ROOT)
+          assert (static_root / 'js' / 'script.js').is_file(), 'Missing collected script.js'
+          assert (static_root / 'css' / 'style.css').is_file(), 'Missing collected style.css'
+
+          http_client = Client()
+          redirect_resp = http_client.get('/', HTTP_HOST='ai-generative-hub.onrender.com')
+          assert redirect_resp.status_code == 301, f'Expected 301 SSL redirect, got {redirect_resp.status_code}'
+
+          home_resp = http_client.get('/', secure=True, HTTP_HOST='ai-generative-hub.onrender.com')
+          assert home_resp.status_code == 200, f'Expected 200 on /, got {home_resp.status_code}'
+
+          chat_resp = http_client.get('/chat', secure=True, HTTP_HOST='ai-generative-hub.onrender.com')
+          assert chat_resp.status_code == 200, f'Expected 200 on /chat, got {chat_resp.status_code}'
+
+          csrf_client = Client(enforce_csrf_checks=True)
+          csrf_resp = csrf_client.post('/api', {'prompt': 'hi'}, secure=True, HTTP_HOST='ai-generative-hub.onrender.com')
+          assert csrf_resp.status_code == 403, f'Expected 403 without CSRF, got {csrf_resp.status_code}'
+          print('All production route, static asset, SSL redirect, and CSRF checks passed.')
+          EOF
+
+      - name: Verify production WSGI startup with Gunicorn
+        run: |
+          python -c "import chatbot.wsgi; assert chatbot.wsgi.application is not None"
+          python -m gunicorn chatbot.wsgi:application --bind 127.0.0.1:8000 --workers 1 --timeout 30 &
+          GUNICORN_PID=$!
+          trap 'kill "$GUNICORN_PID" 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 15); do
+            if ! kill -0 "$GUNICORN_PID" 2>/dev/null; then
+              echo "Gunicorn exited unexpectedly"
+              exit 1
+            fi
+            if curl -s -o /dev/null http://127.0.0.1:8000/; then
+              break
+            fi
+            sleep 1
+          done
+
+          kill -0 "$GUNICORN_PID"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Host: ai-generative-hub.onrender.com" http://127.0.0.1:8000/)
+          echo "Gunicorn HTTP / status: $STATUS"
+          test "$STATUS" = "301" -o "$STATUS" = "200"
